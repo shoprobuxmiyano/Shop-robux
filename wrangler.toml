@@ -1,0 +1,12 @@
+name = "hosting"
+main = "worker.js"
+compatibility_date = "2026-12-11"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "robux-shop-db"
+database_id = "10963be4-8c29-4a1b-a961-37c7b415ab8d"
