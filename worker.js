@@ -495,4 +495,3 @@ export default {
     return jsonRes({ status: false, message: "Route không tồn tại", path: url.pathname }, 404, origin);
   }
 };
-      
