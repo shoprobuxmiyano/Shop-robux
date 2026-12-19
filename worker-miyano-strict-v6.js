@@ -1,0 +1,1450 @@
+/**
+ * Shop Miyano - Cloudflare Worker (worker-v6-strict.js)
+ * Integrated from worker-v4_3_3.js + D1/KV order persistence routes:
+ * - Strict wallet-backed order creation and refund flow
+ * - Shop orders are sourced only from D1 records created after wallet debit
+ */
+const API_BASE = "https://shopshouldcare.com/api/v1";
+const DEFAULT_HOSTING_WORKER_URL = "https://hosting.nguyengiabinh136.workers.dev";
+
+const MIN_120H_ROBUX = 70;
+const MIN_PLUS_ROBUX = 50;
+
+
+function getHostingWorkerUrl(env) {
+  const fromEnv = String((env && (env.HOSTING_WORKER_URL || env.WORKER_HOST_URL)) || "").trim();
+  return (fromEnv || DEFAULT_HOSTING_WORKER_URL).replace(/\/+$/, "");
+}
+
+function corsHeaders(origin = "*") {
+  return {
+    "Access-Control-Allow-Origin": origin || "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Auth-Token, X-Token, X-Idempotency-Key, Idempotency-Key, X-Signature, X-Api-Key, X-Apibank-Token, X-Sepay-Api-Key, X-Owner-Username, X-Admin-Key",
+    "Vary": "Origin",
+    "Content-Type": "application/json; charset=utf-8"
+  };
+}
+
+function jsonRes(data, status = 200, origin = "*") {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: corsHeaders(origin)
+  });
+}
+
+async function readJsonBody(request) {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+function getApibankToken(env) {
+  return String((env && (env.APIBANK_TOKEN || env.APIBANK_API_KEY)) || "").trim();
+}
+
+function getApibankHistoryUrl(env) {
+  const custom = String((env && env.APIBANK_HISTORY_URL) || "").trim();
+  if (custom) return custom;
+  const tok = getApibankToken(env);
+  return tok ? `https://apibank.com.vn/v3/mbbank/transhistory/${encodeURIComponent(tok)}` : "";
+}
+
+function getSepayApiKey(env) {
+  return String((env && env.SEPAY_API_KEY) || "").trim();
+}
+
+function hasDb(env) {
+  return Boolean(env && env.DB && typeof env.DB.prepare === "function");
+}
+
+function getKvBinding(env) {
+  if (!env) return null;
+  const kv = env.SHOP_KV || env.KV || null;
+  if (kv && typeof kv.get === "function" && typeof kv.put === "function") {
+    return kv;
+  }
+  return null;
+}
+
+function hasKv(env) {
+  return Boolean(getKvBinding(env));
+}
+
+function isKvQuotaOrError(err) {
+  const msg = String((err && err.message) || err || "").toLowerCase();
+  return (
+    msg.includes("limit exceeded") ||
+    msg.includes("kv put()") ||
+    msg.includes("quota") ||
+    msg.includes("429") ||
+    msg.includes("too many requests")
+  );
+}
+
+async function safeKvGet(env, key, type = "text") {
+  const kv = getKvBinding(env);
+  if (!kv) return null;
+  try {
+    return type === "json" ? await kv.get(key, "json") : await kv.get(key);
+  } catch {
+    return null;
+  }
+}
+
+async function safeKvPut(env, key, value, opts) {
+  const kv = getKvBinding(env);
+  if (!kv) return false;
+  try {
+    if (opts) await kv.put(key, value, opts);
+    else await kv.put(key, value);
+    return true;
+  } catch (err) {
+    if (isKvQuotaOrError(err)) return false;
+    return false;
+  }
+}
+
+function getMemoryAuthStore() {
+  if (!globalThis.__miyanoMemoryUsers) globalThis.__miyanoMemoryUsers = new Map();
+  if (!globalThis.__miyanoMemorySessions) globalThis.__miyanoMemorySessions = new Map();
+  if (!globalThis.__miyanoMemoryCards) globalThis.__miyanoMemoryCards = [];
+  if (!globalThis.__miyanoMemoryOrders) globalThis.__miyanoMemoryOrders = [];
+  return {
+    users: globalThis.__miyanoMemoryUsers,
+    sessions: globalThis.__miyanoMemorySessions,
+    cards: globalThis.__miyanoMemoryCards,
+    orders: globalThis.__miyanoMemoryOrders
+  };
+}
+
+async function hashPasswordWithSalt(password, saltHex = null) {
+  const enc = new TextEncoder();
+  let saltBytes;
+  if (saltHex && /^[0-9a-f]+$/i.test(saltHex)) {
+    saltBytes = new Uint8Array(saltHex.match(/.{1,2}/g).map((h) => parseInt(h, 16)));
+  } else {
+    saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  }
+  const actualSaltHex = Array.from(saltBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const digestBuf = await crypto.subtle.digest("SHA-256", enc.encode(`${actualSaltHex}:${password}`));
+  const hashHex = Array.from(new Uint8Array(digestBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return { saltHex: actualSaltHex, hashHex };
+}
+
+function generateSessionToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function extractBearerToken(request) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (match) return match[1].trim();
+  return (request.headers.get("X-Auth-Token") || request.headers.get("X-Token") || "").trim();
+}
+
+async function ensureUsersTotalDepositedColumn(env) {
+  if (!hasDb(env)) return;
+  try {
+    await env.DB.prepare("ALTER TABLE users ADD COLUMN total_deposited INTEGER NOT NULL DEFAULT 0").run();
+  } catch {}
+}
+
+async function ensureAuthTables(env) {
+  if (!hasDb(env)) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      email TEXT,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      balance INTEGER NOT NULL DEFAULT 0,
+      total_deposited INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `).run();
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      token TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      email TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    )
+  `).run();
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS wallet_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL,
+      delta INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'adjust',
+      note TEXT,
+      ref_code TEXT,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+async function ensureCardsTable(env) {
+  if (!hasDb(env)) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS shouldcare_cards (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      telco TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      fee_rate REAL NOT NULL DEFAULT 0,
+      fee_amount INTEGER NOT NULL DEFAULT 0,
+      receive_amount INTEGER NOT NULL DEFAULT 0,
+      serial TEXT NOT NULL,
+      code TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      credited INTEGER NOT NULL DEFAULT 0,
+      admin_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+async function ensureRefundTable(env) {
+  if (!hasDb(env)) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS order_refunds (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id TEXT NOT NULL UNIQUE,
+      username TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      reason TEXT,
+      source TEXT,
+      balance_after INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+async function ensureSepayTable(env) {
+  if (!hasDb(env)) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS sepay_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sepay_tx_id TEXT UNIQUE,
+      reference_code TEXT,
+      gateway TEXT,
+      content TEXT,
+      transfer_amount INTEGER NOT NULL DEFAULT 0,
+      credited_amount INTEGER NOT NULL DEFAULT 0,
+      matched_username TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      raw_payload TEXT,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+async function findUserByIdentifier(env, identifier) {
+  const clean = String(identifier || "").trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    await ensureUsersTotalDepositedColumn(env);
+    const row = await env.DB.prepare(
+      "SELECT id, username, email, password_hash, password_salt, balance, COALESCE(total_deposited, 0) AS total_deposited, created_at, updated_at FROM users WHERE lower(username) = ?1 OR lower(email) = ?1 LIMIT 1"
+    ).bind(lower).first();
+    if (row) return row;
+  }
+
+  if (!hasDb(env)) {
+    const byUser = await safeKvGet(env, `user:u:${lower}`, "json");
+    if (byUser) return byUser;
+  }
+
+  for (const u of getMemoryAuthStore().users.values()) {
+    if (u.username.toLowerCase() === lower || (u.email && u.email.toLowerCase() === lower)) {
+      return u;
+    }
+  }
+  return null;
+}
+
+async function saveUserRecord(env, userRec, isUpdate = false) {
+  const lowerU = String(userRec.username).toLowerCase();
+  const lowerE = userRec.email ? String(userRec.email).toLowerCase() : "";
+
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    await ensureUsersTotalDepositedColumn(env);
+    const safeDep = Math.max(0, Math.round(Number(userRec.total_deposited || 0)));
+    if (isUpdate) {
+      await env.DB.prepare(
+        "UPDATE users SET email = COALESCE(?1, email), password_hash = ?2, password_salt = ?3, balance = ?4, total_deposited = MAX(COALESCE(total_deposited, 0), ?5), updated_at = ?6 WHERE lower(username) = ?7"
+      ).bind(userRec.email || null, userRec.password_hash, userRec.password_salt, Math.max(0, Number(userRec.balance || 0)), safeDep, userRec.updated_at, lowerU).run();
+    } else {
+      await env.DB.prepare(
+        "INSERT INTO users (username, email, password_hash, password_salt, balance, total_deposited, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+      ).bind(userRec.username, userRec.email || null, userRec.password_hash, userRec.password_salt, Number(userRec.balance || 0), safeDep, userRec.created_at, userRec.updated_at).run();
+    }
+  }
+
+  if (!hasDb(env)) {
+    await safeKvPut(env, `user:u:${lowerU}`, JSON.stringify(userRec));
+    if (lowerE) await safeKvPut(env, `user:e:${lowerE}`, userRec.username);
+  }
+  getMemoryAuthStore().users.set(lowerU, userRec);
+}
+
+async function createAndSaveSession(env, username, email) {
+  const token = generateSessionToken();
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const sessionObj = { token, username, email: email || "", created_at: createdAt, expires_at: expiresAt };
+
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    await env.DB.prepare(
+      "INSERT INTO user_sessions (token, username, email, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+    ).bind(token, username, email || null, createdAt, expiresAt).run();
+  }
+  getMemoryAuthStore().sessions.set(token, sessionObj);
+  return sessionObj;
+}
+
+async function getSessionFromToken(env, token) {
+  if (!token) return null;
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    const row = await env.DB.prepare(
+      "SELECT token, username, email, created_at, expires_at FROM user_sessions WHERE token = ?1 LIMIT 1"
+    ).bind(token).first();
+    if (row && new Date(row.expires_at).getTime() > Date.now()) return row;
+  }
+  const memSess = getMemoryAuthStore().sessions.get(token);
+  if (memSess && new Date(memSess.expires_at).getTime() > Date.now()) return memSess;
+  return null;
+}
+
+async function deleteSessionToken(env, token) {
+  if (!token) return;
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    await env.DB.prepare("DELETE FROM user_sessions WHERE token = ?1").bind(token).run();
+  }
+  getMemoryAuthStore().sessions.delete(token);
+}
+
+function normalizeAuthPath(pathname) {
+  if (pathname === "/api/partner/login" || pathname === "/api/login") return "/api/auth/login";
+  if (pathname === "/api/partner/register" || pathname === "/api/register") return "/api/auth/register";
+  if (pathname === "/api/partner/me") return "/api/auth/me";
+  return pathname;
+}
+
+async function handleAuthRoutes(request, env, url, origin) {
+  const path = normalizeAuthPath(url.pathname);
+  if (path === "/api/auth/register" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const username = String(body.username || "").trim();
+    const email = String(body.email || body.gmail || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    if (!username || username.length < 3 || !/^[a-zA-Z0-9_.-]+$/.test(username)) {
+      return jsonRes({ status: false, message: "Tên tài khoản không hợp lệ" }, 400, origin);
+    }
+    if (await findUserByIdentifier(env, username)) {
+      return jsonRes({ status: false, message: "Tên tài khoản đã tồn tại" }, 409, origin);
+    }
+    const now = new Date().toISOString();
+    const { saltHex, hashHex } = await hashPasswordWithSalt(password);
+    const newUser = { username, email, password_hash: hashHex, password_salt: saltHex, balance: 0, total_deposited: 0, created_at: now, updated_at: now };
+    await saveUserRecord(env, newUser, false);
+    const session = await createAndSaveSession(env, username, email);
+    return jsonRes({ status: true, message: "Đăng ký thành công", data: { username, email, balance: 0, balance_text: "0 VNĐ", token: session.token } }, 201, origin);
+  }
+  if (path === "/api/auth/login" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const identifier = String(body.username || body.email || body.identifier || "").trim();
+    const password = String(body.password || "");
+    const user = await findUserByIdentifier(env, identifier);
+    if (!user) return jsonRes({ status: false, message: "Không tìm thấy tài khoản" }, 401, origin);
+    const { hashHex } = await hashPasswordWithSalt(password, user.password_salt);
+    if (hashHex !== user.password_hash) return jsonRes({ status: false, message: "Mật khẩu không chính xác" }, 401, origin);
+    const session = await createAndSaveSession(env, user.username, user.email || "");
+    return jsonRes({ status: true, message: "Đăng nhập thành công", data: { username: user.username, email: user.email || "", balance: Number(user.balance || 0), balance_text: `${Number(user.balance || 0).toLocaleString("vi-VN")} VNĐ`, token: session.token } }, 200, origin);
+  }
+  if (path === "/api/auth/logout" && request.method === "POST") {
+    await deleteSessionToken(env, extractBearerToken(request));
+    return jsonRes({ status: true, message: "Đã đăng xuất" }, 200, origin);
+  }
+  if (path === "/api/auth/me" && request.method === "GET") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Chưa đăng nhập" }, 401, origin);
+    const user = await findUserByIdentifier(env, sess.username);
+    return jsonRes({ status: true, data: { logged_in: true, username: sess.username, email: user?.email || "", balance: Number(user?.balance || 0), balance_text: `${Number(user?.balance || 0).toLocaleString("vi-VN")} VNĐ`, total_deposited: Number(user?.total_deposited || 0) } }, 200, origin);
+  }
+  return null;
+}
+
+function getShouldCareApiKey(env) {
+  return String((env && (env.SHOULDCARE_API_KEY || env.PARTNER_API_KEY)) || "").trim();
+}
+
+function shouldcareHeaders(env, withJson = false) {
+  const key = getShouldCareApiKey(env);
+  const h = { "Accept": "application/json" };
+  if (key) {
+    h["Authorization"] = `Bearer ${key}`;
+    h["X-Api-Key"] = key;
+  }
+  if (withJson) h["Content-Type"] = "application/json";
+  return h;
+}
+
+async function callShouldCare(env, pathWithQuery, { method = "GET", body = null } = {}) {
+  const targetUrl = `${API_BASE}${pathWithQuery.startsWith("/") ? "" : "/"}${pathWithQuery}`;
+  const init = { method, headers: shouldcareHeaders(env, body !== null && body !== undefined) };
+  if (body !== null && body !== undefined) init.body = typeof body === "string" ? body : JSON.stringify(body);
+  const resp = await fetch(targetUrl, init);
+  const text = await resp.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { parsed = { raw: text }; }
+  return { ok: resp.ok, status: resp.status, data: parsed };
+}
+
+function normalizeOrderPath(pathname) {
+  const map = {
+    "/api/rates": "/api/shouldcare/rates",
+    "/api/stock": "/api/shouldcare/stock",
+    "/api/stock/detailed": "/api/shouldcare/stock/detailed",
+    "/api/roblox/user": "/api/shouldcare/roblox/user",
+    "/api/roblox/gamepasses": "/api/shouldcare/roblox/gamepasses",
+    "/api/roblox/check-plus": "/api/shouldcare/roblox/check-plus",
+    "/api/orders/robux-120h": "/api/shouldcare/orders/robux-120h",
+    "/api/orders/robux-plus": "/api/shouldcare/orders/robux-plus",
+    "/api/orders/1s": "/api/shouldcare/orders/robux-plus",
+    "/api/orders/status": "/api/shouldcare/orders/status",
+    "/api/orders/check-status": "/api/shouldcare/orders/check-status",
+    "/api/partner/transactions": "/api/shouldcare/partner/transactions",
+    "/api/partner/rates": "/api/shouldcare/partner/rates"
+  };
+  return map[pathname] || pathname;
+}
+
+async function ensureOrdersTable(env) {
+  if (!hasDb(env)) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS shouldcare_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL,
+      roblox_username TEXT NOT NULL,
+      service_type TEXT NOT NULL,
+      robux_amount INTEGER NOT NULL,
+      price_vnd INTEGER NOT NULL,
+      supplier TEXT NOT NULL DEFAULT '1',
+      order_code TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      partner_note TEXT,
+      done_image TEXT,
+      raw_response TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+function parseTimestampSafe(val) {
+  if (!val) return 0;
+  const iso = Date.parse(String(val));
+  if (!Number.isNaN(iso)) return iso;
+  const m = String(val).match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s+(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?/);
+  if (m) {
+    const year = m[6] ? (m[6].length === 2 ? 2000 + Number(m[6]) : Number(m[6])) : new Date().getUTCFullYear();
+    return Date.UTC(year, Number(m[5]) - 1, Number(m[4]), Number(m[1]), Number(m[2]), Number(m[3] || 0));
+  }
+  return 0;
+}
+
+function normalizeOrderRowForAdmin(row) {
+  if (!row || typeof row !== "object") return null;
+  const orderCode = String(row.order_code || row.partner_order_code || row.code || "").trim();
+  const partnerOrderCode = String(row.partner_order_code || orderCode).trim();
+  const webUser = String(row.web_username || row.account_username || row.owner_username || row.username || "guest").trim();
+  const robloxUser = String(row.roblox_username || row.roblox || row.player || row.username || "-").trim();
+  const serviceType = String(row.service_type || row.order_type || row.type || "robux").trim();
+  const robuxAmount = Number(row.robux_amount ?? row.robux ?? row.amount ?? 0);
+  const priceVnd = Math.round(Number(row.shop_price_vnd ?? row.price_vnd ?? row.total_vnd ?? 0));
+  return {
+    id: row.id ?? orderCode,
+    order_code: orderCode || (row.id ? String(row.id) : ""),
+    partner_order_code: partnerOrderCode || "",
+    username: robloxUser,
+    web_username: webUser,
+    account_username: webUser,
+    roblox_username: robloxUser,
+    service_type: serviceType,
+    order_type: serviceType,
+    robux_amount: robuxAmount,
+    price_vnd: priceVnd,
+    shop_price_vnd: priceVnd,
+    supplier: String(row.supplier || "1"),
+    status: String(row.status || "pending"),
+    refunded: Number(row.refunded || 0),
+    partner_note: String(row.partner_note || row.note || row.message || (shopStatusIsCompleted(row.status) ? "Đơn của bạn đã hoàn tất!" : "")),
+    supplier_content: String(row.supplier_content || row.partner_note || row.note || row.message || ""),
+    display_content: String(row.display_content || (shopStatusIsCompleted(row.status) ? "Đơn của bạn đã hoàn tất!" : row.partner_note || row.note || row.message || "")),
+    done_image: String(row.done_image || row.proof_image || row.evidence_image || row.image_url || row.image || ""),
+    created_at: row.created_at || row.createdAt || new Date().toISOString(),
+    updated_at: row.updated_at || row.updatedAt || row.created_at || new Date().toISOString()
+  };
+}
+
+
+async function ensureShopWalletOrdersTable(env) {
+  if (!hasDb(env)) throw new Error("Cần cấu hình D1 binding DB để xử lý ví an toàn.");
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS shop_wallet_orders (
+      order_code TEXT PRIMARY KEY,
+      client_request_id TEXT NOT NULL UNIQUE,
+      web_username TEXT NOT NULL,
+      roblox_username TEXT NOT NULL,
+      service_type TEXT NOT NULL,
+      robux_amount INTEGER NOT NULL CHECK(robux_amount > 0),
+      price_vnd INTEGER NOT NULL CHECK(price_vnd > 0),
+      gamepass_id TEXT,
+      partner_order_code TEXT,
+      status TEXT NOT NULL DEFAULT 'processing',
+      partner_status TEXT,
+      partner_note TEXT,
+      supplier_content TEXT,
+      display_content TEXT,
+      done_image TEXT,
+      refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded IN (0,1)),
+      raw_response TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `).run();
+  const migrations = [
+    "ALTER TABLE shop_wallet_orders ADD COLUMN supplier_content TEXT",
+    "ALTER TABLE shop_wallet_orders ADD COLUMN display_content TEXT",
+    "ALTER TABLE shop_wallet_orders ADD COLUMN done_image TEXT",
+    "ALTER TABLE shop_wallet_orders ADD COLUMN partner_order_code TEXT",
+    "ALTER TABLE shop_wallet_orders ADD COLUMN partner_status TEXT",
+    "ALTER TABLE shop_wallet_orders ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0"
+  ];
+  for (const sql of migrations) { try { await env.DB.prepare(sql).run(); } catch {} }
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS shop_order_refunds (
+      order_id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      amount INTEGER NOT NULL CHECK(amount > 0),
+      idempotency_key TEXT NOT NULL UNIQUE,
+      reason TEXT,
+      balance_after INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_shop_wallet_orders_user_created ON shop_wallet_orders(web_username, created_at)").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_shop_wallet_orders_status ON shop_wallet_orders(status)").run();
+}
+
+function shopStatusIsCompleted(status) {
+  return FINAL_NON_REFUND_STATUSES.has(normalizeOrderStatusUpper(status));
+}
+function shopStatusNeedsRefund(status) {
+  const s = normalizeOrderStatusUpper(status);
+  // Chỉ các trạng thái kết thúc mang nghĩa hủy/từ chối/hoàn được đại lý trả về mới được hoàn.
+  return ["CANCELLED", "CANCELED", "CANCEL", "REJECTED", "REFUND", "REFUNDED", "OUT_OF_STOCK", "FAILED", "FAIL", "ERROR", "HỦY", "HUỶ", "ĐÃ HỦY", "ĐÃ HUỶ", "HOÀN TIỀN", "THẤT BẠI"].includes(s);
+}
+function unwrapPartnerOrder(payload) {
+  let d = payload && typeof payload === "object" ? payload : {};
+  for (let i = 0; i < 5; i++) {
+    const next = d.order || d.data;
+    if (!next || typeof next !== "object" || next === d) break;
+    d = next;
+  }
+  return d;
+}
+function extractPartnerOrderData(payload) {
+  const root = payload && typeof payload === "object" ? payload : {};
+  const d = unwrapPartnerOrder(root);
+  const first = (...vals) => vals.find(v => v !== undefined && v !== null && String(v).trim() !== "");
+  const code = first(d.partner_order_code, d.agency_order_code, d.supplier_order_code, d.shouldcare_order_id, d.external_id, d.order_code, d.order_id, d.id, root.partner_order_code, root.order_code, root.order_id, root.id);
+  const status = first(d.status, d.state, d.order_status, root.status, root.state, "processing");
+  const content = first(d.content, d.partner_content, d.delivery_content, d.result, d.description, d.note, d.partner_note, d.message, d.error_message, root.content, root.message, "");
+  let image = first(d.done_image, d.proof_image, d.evidence_image, d.screenshot_url, d.proof_url, d.evidence_url, d.image_url, d.image, d.proof, root.done_image, root.proof_image, root.image_url, "");
+  if (Array.isArray(d.images) && d.images.length) image = d.images[0];
+  if (image && typeof image === "object") image = image.url || image.src || image.href || image.image_url || "";
+  return {
+    code: String(code || "").trim(),
+    status: String(status || "processing").trim(),
+    note: String(first(d.partner_note, d.note, d.message, d.error_message, content, "") || "").trim(),
+    content: String(content || "").trim(),
+    image: /^https?:\/\//i.test(String(image || "").trim()) ? String(image).trim() : "",
+    raw: d
+  };
+}
+function getShopDisplayContent(status, supplierContent) {
+  if (shopStatusIsCompleted(status)) return "Đơn của bạn đã hoàn tất!";
+  return String(supplierContent || "").trim();
+}
+
+async function refundShopWalletOrderAtomic(env, orderCode, reason = "Đại lý hủy/hoàn đơn") {
+  await ensureShopWalletOrdersTable(env);
+  const code = String(orderCode || "").trim().toUpperCase();
+  if (!code) return { ok: false, message: "Thiếu mã đơn" };
+  const row = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE upper(order_code)=?1 LIMIT 1").bind(code).first();
+  if (!row) return { ok: false, message: "Không tìm thấy đơn Shop Miyano cần hoàn" };
+  if (Number(row.refunded || 0) === 1) {
+    const old = await env.DB.prepare("SELECT amount,balance_after,created_at FROM shop_order_refunds WHERE order_id=?1").bind(row.order_code).first();
+    return { ok: true, already_refunded: true, amount: Number(old?.amount || row.price_vnd || 0), balance: Number(old?.balance_after || 0) };
+  }
+  if (shopStatusIsCompleted(row.status) || !shopStatusNeedsRefund(row.status)) {
+    return { ok: false, message: "Chỉ hoàn tiền khi đại lý đã xác nhận đơn bị hủy/từ chối/hoàn." };
+  }
+  const amount = Number(row.price_vnd);
+  if (!Number.isSafeInteger(amount) || amount <= 0 || !row.web_username) return { ok: false, message: "Dữ liệu giá hoặc chủ đơn không hợp lệ; từ chối hoàn tiền." };
+  const now = new Date().toISOString();
+  const idem = `SHOP_REFUND_${row.order_code}`;
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO shop_order_refunds (order_id, username, amount, idempotency_key, reason, balance_after, created_at)
+        SELECT o.order_code, o.web_username, o.price_vnd, ?1, ?2, 0, ?3
+        FROM shop_wallet_orders o JOIN users u ON lower(u.username)=lower(o.web_username)
+        WHERE o.order_code=?4 AND o.refunded=0
+          AND upper(o.status) NOT IN ('COMPLETED','COMPLETE','SUCCESS','DONE','DELIVERED','PAID_DONE','HOÀN THÀNH','HOÀN TẤT','THÀNH CÔNG')
+          AND upper(o.status) IN ('CANCELLED','CANCELED','CANCEL','REJECTED','REFUND','REFUNDED','OUT_OF_STOCK','FAILED','FAIL','ERROR','HỦY','HUỶ','ĐÃ HỦY','ĐÃ HUỶ','HOÀN TIỀN','THẤT BẠI')
+      `).bind(idem, String(reason || "Đại lý hủy đơn").slice(0,500), now, row.order_code),
+      env.DB.prepare(`
+        UPDATE users SET balance=balance+?1,updated_at=?2
+        WHERE lower(username)=lower(?3)
+          AND EXISTS (SELECT 1 FROM shop_order_refunds WHERE order_id=?4 AND idempotency_key=?5)
+          AND EXISTS (SELECT 1 FROM shop_wallet_orders WHERE order_code=?4 AND refunded=0)
+      `).bind(amount, now, row.web_username, row.order_code, idem),
+      env.DB.prepare(`
+        UPDATE shop_order_refunds SET balance_after=(SELECT balance FROM users WHERE lower(username)=lower(?1) LIMIT 1)
+        WHERE order_id=?2 AND idempotency_key=?3
+      `).bind(row.web_username, row.order_code, idem),
+      env.DB.prepare(`
+        INSERT INTO wallet_transactions (username,delta,balance_after,kind,note,ref_code,created_at)
+        SELECT u.username, ?1, u.balance, 'refund', ?2, ?3, ?4
+        FROM users u JOIN shop_order_refunds r ON lower(r.username)=lower(u.username)
+        WHERE r.order_id=?5 AND r.idempotency_key=?6
+          AND NOT EXISTS (SELECT 1 FROM wallet_transactions WHERE ref_code=?6 AND kind='refund')
+      `).bind(amount, `Hoàn tiền đơn bị đại lý hủy (#${row.order_code})`, idem, now, row.order_code, idem),
+      env.DB.prepare(`
+        UPDATE shop_wallet_orders SET refunded=1,status='refunded',partner_note=?1,display_content=?1,updated_at=?2
+        WHERE order_code=?3 AND refunded=0
+          AND EXISTS (SELECT 1 FROM shop_order_refunds WHERE order_id=?3 AND idempotency_key=?4)
+      `).bind(String(reason || "Đại lý hủy đơn").slice(0,500), now, row.order_code, idem)
+    ]);
+  } catch (err) {
+    const existing = await env.DB.prepare("SELECT amount,balance_after FROM shop_order_refunds WHERE order_id=?1").bind(row.order_code).first();
+    if (existing) return { ok: true, already_refunded: true, amount: Number(existing.amount || 0), balance: Number(existing.balance_after || 0) };
+    return { ok: false, message: `Không thể hoàn tiền an toàn: ${err?.message || "lỗi D1"}` };
+  }
+  const refund = await env.DB.prepare("SELECT amount,balance_after FROM shop_order_refunds WHERE order_id=?1").bind(row.order_code).first();
+  if (!refund) return { ok: false, message: "Đại lý chưa xác nhận hủy hoặc không thể xác minh tài khoản nhận hoàn." };
+  return { ok: true, already_refunded: false, amount: Number(refund.amount), balance: Number(refund.balance_after || 0) };
+}
+
+async function handleShopWalletOrderRoutes(request, env, url, origin) {
+  const path = url.pathname.replace(/\/+$/, "");
+  if (path !== "/api/shop/orders/create" && path !== "/api/shop/orders/sync") return null;
+  if (!hasDb(env)) return jsonRes({ status: false, message: "Thiếu D1 DB; đã khóa mua hàng để bảo vệ số dư." }, 503, origin);
+  await ensureAuthTables(env);
+  await ensureShopWalletOrdersTable(env);
+  const token = extractBearerToken(request);
+  const sess = await getSessionFromToken(env, token);
+  if (!sess) return jsonRes({ status: false, message: "Bạn phải đăng ký hoặc đăng nhập mới được mua hàng." }, 401, origin);
+  const account = await findUserByIdentifier(env, sess.username);
+  if (!account) return jsonRes({ status: false, message: "Không tìm thấy tài khoản ví hợp lệ." }, 401, origin);
+
+  if (path === "/api/shop/orders/create" && request.method === "POST") {
+    if (!getShouldCareApiKey(env)) return jsonRes({ status: false, message: "Shop chưa cấu hình SHOULDCARE_API_KEY; không nhận đơn để tránh trừ tiền khi không thể gửi đại lý." }, 503, origin);
+    const body = await readJsonBody(request);
+    if (!body || typeof body !== "object") return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const requestId = String(body.client_request_id || request.headers.get("Idempotency-Key") || request.headers.get("X-Idempotency-Key") || "").trim();
+    if (!/^[A-Za-z0-9_-]{12,100}$/.test(requestId)) return jsonRes({ status: false, message: "Thiếu mã yêu cầu mua hàng hợp lệ." }, 400, origin);
+
+    const robloxUsername = String(body.roblox_username || body.username || "").trim();
+    const pkg = String(body.package || body.pkg || "").toLowerCase();
+    const robuxRaw = Number(body.robux_amount ?? body.robux);
+    const robux = Math.floor(robuxRaw);
+    const min = pkg === "plus" ? MIN_PLUS_ROBUX : (pkg === "120h" ? MIN_120H_ROBUX : 0);
+    const gamepassId = String(body.gamepass_id || "").trim();
+    if (!robloxUsername || robloxUsername.length > 32 || !/^[A-Za-z0-9_]{3,32}$/.test(robloxUsername) || !min || !Number.isSafeInteger(robuxRaw) || robuxRaw !== robux || robux < min || robux > 1000000) {
+      return jsonRes({ status: false, message: "Username Roblox, gói hoặc số Robux không hợp lệ." }, 400, origin);
+    }
+    if (pkg === "120h" && (!/^\d{1,20}$/.test(gamepassId) || !Number.isSafeInteger(Number(gamepassId)) || Number(gamepassId) <= 0)) {
+      return jsonRes({ status: false, message: "Game Pass ID không hợp lệ." }, 400, origin);
+    }
+    // Giá là nguồn sự thật duy nhất ở Worker; tuyệt đối bỏ qua price_vnd từ trình duyệt.
+    const price = Math.round(robux * (pkg === "plus" ? 13000 / 50 : 11000 / 70));
+    if (!Number.isSafeInteger(price) || price <= 0) return jsonRes({ status: false, message: "Không tính được giá đơn hợp lệ." }, 400, origin);
+
+    const previous = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE client_request_id=?1 LIMIT 1").bind(requestId).first();
+    if (previous) {
+      if (String(previous.web_username).toLowerCase() !== String(sess.username).toLowerCase() || previous.roblox_username.toLowerCase() !== robloxUsername.toLowerCase() || Number(previous.robux_amount) !== robux || Number(previous.price_vnd) !== price || previous.service_type !== (pkg === "plus" ? "robux-plus" : "robux-120h")) {
+        return jsonRes({ status: false, message: "Mã yêu cầu đã được sử dụng cho một đơn khác." }, 409, origin);
+      }
+      const current = await findUserByIdentifier(env, sess.username);
+      return jsonRes({ status: true, duplicate: true, order: previous, balance: Number(current?.balance || 0) }, 200, origin);
+    }
+
+    const orderCode = `MYN-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0,8).toUpperCase()}`;
+    const now = new Date().toISOString();
+    try {
+      // Một batch D1: chỉ khi trừ ví thành công mới tạo order + ledger.
+      await env.DB.batch([
+        env.DB.prepare("UPDATE users SET balance=balance-?1,updated_at=?2 WHERE lower(username)=lower(?3) AND balance>=?1 AND balance>=0")
+          .bind(price, now, sess.username),
+        env.DB.prepare(`
+          INSERT INTO shop_wallet_orders
+          (order_code,client_request_id,web_username,roblox_username,service_type,robux_amount,price_vnd,gamepass_id,status,created_at,updated_at)
+          SELECT ?1,?2,?3,?4,?5,?6,?7,?8,'processing',?9,?9 WHERE changes()>0
+        `).bind(orderCode, requestId, sess.username, robloxUsername, pkg === "plus" ? "robux-plus" : "robux-120h", robux, price, gamepassId || null, now),
+        env.DB.prepare(`
+          INSERT INTO wallet_transactions (username,delta,balance_after,kind,note,ref_code,created_at)
+          SELECT username,?1,balance,'shop_order',?2,?3,?4 FROM users
+          WHERE lower(username)=lower(?5) AND EXISTS (SELECT 1 FROM shop_wallet_orders WHERE order_code=?3)
+        `).bind(-price, `Thanh toán đơn ${orderCode}`, orderCode, now, sess.username)
+      ]);
+    } catch (err) {
+      const duplicate = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE client_request_id=?1 LIMIT 1").bind(requestId).first();
+      if (duplicate && String(duplicate.web_username).toLowerCase() === String(sess.username).toLowerCase()) {
+        const current = await findUserByIdentifier(env, sess.username);
+        return jsonRes({ status: true, duplicate: true, order: duplicate, balance: Number(current?.balance || 0) }, 200, origin);
+      }
+      return jsonRes({ status: false, message: "Không thể ghi nhận thanh toán an toàn; vui lòng tải lại số dư trước khi thử lại." }, 500, origin);
+    }
+    const reservedOrder = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1 LIMIT 1").bind(orderCode).first();
+    if (!reservedOrder) return jsonRes({ status: false, code: "INSUFFICIENT_BALANCE", message: "Số dư ví không đủ." }, 409, origin);
+    const balanceAfterDebit = Number((await findUserByIdentifier(env, sess.username))?.balance || 0);
+
+    const partnerPath = pkg === "plus" ? "/orders/robux-plus" : "/orders/robux-120h";
+    const partnerPayload = {
+      agency: "SHOULD", supplier: "SHOULD", username: robloxUsername,
+      robux_amount: robux, robux, package: pkg, mode: pkg === "plus" ? "auto" : "120h",
+      gamepass_id: pkg === "120h" ? Number(gamepassId) : null,
+      client_order_id: orderCode, idempotency_key: orderCode
+    };
+    try {
+      const partner = await callShouldCare(env, partnerPath, { method: "POST", body: partnerPayload });
+      const pd = extractPartnerOrderData(partner.data);
+      const explicitReject = [400,401,403,404,422].includes(Number(partner.status)) || (partner.ok && (partner.data?.status === false || partner.data?.success === false));
+      // Chỉ hoàn tự động khi đại lý trả lời từ chối rõ ràng, không có mã đơn đại lý.
+      if (explicitReject && !pd.code) {
+        const msg = String(pd.content || pd.note || partner.data?.error || "Đại lý từ chối đơn hàng").slice(0,500);
+        await env.DB.prepare("UPDATE shop_wallet_orders SET status='cancelled',partner_status='cancelled',partner_note=?1,supplier_content=?1,display_content=?1,raw_response=?2,updated_at=?3 WHERE order_code=?4 AND refunded=0")
+          .bind(msg, JSON.stringify(partner.data || {}).slice(0,12000), new Date().toISOString(), orderCode).run();
+        const refund = await refundShopWalletOrderAtomic(env, orderCode, msg);
+        const saved = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1").bind(orderCode).first();
+        const current = await findUserByIdentifier(env, sess.username);
+        return jsonRes({ status: true, order: saved, refunded: refund.ok, refund, balance: Number(current?.balance || balanceAfterDebit) }, 200, origin);
+      }
+      if (!partner.ok || partner.data?.status === false || partner.data?.success === false) {
+        // 5xx, timeout hoặc phản hồi mâu thuẫn: giữ tiền/đơn ở processing để đối soát, không hoàn nhầm.
+        await env.DB.prepare("UPDATE shop_wallet_orders SET partner_order_code=COALESCE(NULLIF(?1,''),partner_order_code),partner_note=?2,supplier_content=?3,done_image=CASE WHEN ?4!='' THEN ?4 ELSE done_image END,raw_response=?5,updated_at=?6 WHERE order_code=?7")
+          .bind(pd.code, "Đang chờ đại lý xác minh kết quả; Shop chưa tự hoàn tiền.", pd.content, pd.image, JSON.stringify(partner.data || {}).slice(0,12000), new Date().toISOString(), orderCode).run();
+      } else {
+        const status = pd.status || "processing";
+        const supplierContent = pd.content || pd.note || "";
+        const displayContent = getShopDisplayContent(status, supplierContent);
+        await env.DB.prepare(`
+          UPDATE shop_wallet_orders SET
+            partner_order_code=COALESCE(NULLIF(?1,''),partner_order_code),
+            status=?2,partner_status=?2,
+            partner_note=?3,
+            supplier_content=?4,
+            display_content=?5,
+            done_image=CASE WHEN ?6!='' THEN ?6 ELSE done_image END,
+            raw_response=?7,updated_at=?8
+          WHERE order_code=?9
+        `).bind(pd.code, status, displayContent || supplierContent, supplierContent, displayContent, pd.image, JSON.stringify(partner.data || {}).slice(0,12000), new Date().toISOString(), orderCode).run();
+        if (shopStatusNeedsRefund(status)) await refundShopWalletOrderAtomic(env, orderCode, supplierContent || "Đại lý xác nhận hủy đơn");
+      }
+      const saved = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1").bind(orderCode).first();
+      const current = await findUserByIdentifier(env, sess.username);
+      return jsonRes({ status: true, order: saved, balance: Number(current?.balance ?? balanceAfterDebit) }, 200, origin);
+    } catch (err) {
+      await env.DB.prepare("UPDATE shop_wallet_orders SET partner_note=?1,display_content=?1,updated_at=?2 WHERE order_code=?3 AND refunded=0")
+        .bind("Đang chờ đại lý xác minh kết quả. Không đặt lại đơn để tránh trùng và không tự hoàn tiền khi chưa có xác nhận.", new Date().toISOString(), orderCode).run();
+      const saved = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1").bind(orderCode).first();
+      return jsonRes({ status: true, uncertain: true, order: saved, balance: balanceAfterDebit, message: "Đơn đã ghi nhận và đang chờ xác minh từ đại lý." }, 200, origin);
+    }
+  }
+
+  if (path === "/api/shop/orders/sync" && request.method === "POST") {
+    const body = await readJsonBody(request) || {};
+    const code = String(body.order_code || "").trim().toUpperCase();
+    if (!code) return jsonRes({ status: false, message: "Thiếu mã đơn" }, 400, origin);
+    const row = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE upper(order_code)=?1 AND lower(web_username)=lower(?2) LIMIT 1").bind(code, sess.username).first();
+    if (!row) return jsonRes({ status: false, message: "Không tìm thấy đơn thuộc tài khoản của bạn." }, 404, origin);
+    if (Number(row.refunded || 0) === 1) {
+      return jsonRes({ status: true, order: row, balance: Number((await findUserByIdentifier(env,sess.username))?.balance || 0) }, 200, origin);
+    }
+    if (!getShouldCareApiKey(env)) return jsonRes({ status: true, pending: true, order: row, message: "Chưa cấu hình kết nối đại lý." }, 200, origin);
+    const partnerCode = String(row.partner_order_code || row.order_code);
+    let partner = null;
+    for (const endpoint of [
+      `/orders/status?order_code=${encodeURIComponent(partnerCode)}`,
+      `/orders/check-status?order_code=${encodeURIComponent(partnerCode)}`,
+      `/orders/status?order_id=${encodeURIComponent(partnerCode)}`
+    ]) {
+      try {
+        const result = await callShouldCare(env, endpoint, { method: "GET" });
+        if (result.ok && result.data && result.data.status !== false) { partner = result; break; }
+      } catch {}
+    }
+    if (!partner) return jsonRes({ status: true, pending: true, order: row, message: "Đại lý chưa trả kết quả mới." }, 200, origin);
+    const pd = extractPartnerOrderData(partner.data);
+    const status = pd.status || row.status;
+    const supplierContent = pd.content || pd.note || row.supplier_content || "";
+    const displayContent = getShopDisplayContent(status, supplierContent);
+    const now = new Date().toISOString();
+    await env.DB.prepare(`
+      UPDATE shop_wallet_orders SET
+        partner_order_code=COALESCE(NULLIF(?1,''),partner_order_code),status=?2,partner_status=?2,
+        partner_note=?3,supplier_content=?4,display_content=?5,
+        done_image=CASE WHEN ?6!='' THEN ?6 ELSE done_image END,
+        raw_response=?7,updated_at=?8 WHERE order_code=?9
+    `).bind(pd.code, status, displayContent || supplierContent, supplierContent, displayContent, pd.image, JSON.stringify(partner.data || {}).slice(0,12000), now, code).run();
+    let refund = null;
+    if (shopStatusNeedsRefund(status)) refund = await refundShopWalletOrderAtomic(env, code, supplierContent || "Đại lý xác nhận hủy đơn");
+    const fresh = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1").bind(code).first();
+    const userNow = await findUserByIdentifier(env, sess.username);
+    return jsonRes({ status: true, order: fresh, refund, balance: Number(userNow?.balance || 0) }, 200, origin);
+  }
+  return null;
+}
+
+async function listOrdersFromD1AndKv(env, { limit = 500, username = "" } = {}) {
+  if (!hasDb(env)) return [];
+  await ensureShopWalletOrdersTable(env);
+  const safeLimit = Math.min(1000, Math.max(1, Number(limit) || 500));
+  const cleanUser = String(username || "").replace(/^@+/, "").trim().toLowerCase();
+  const q = cleanUser
+    ? env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE lower(web_username)=?1 ORDER BY created_at DESC LIMIT ?2").bind(cleanUser, safeLimit)
+    : env.DB.prepare("SELECT * FROM shop_wallet_orders ORDER BY created_at DESC LIMIT ?1").bind(safeLimit);
+  const res = await q.all();
+  const rows = Array.isArray(res?.results) ? res.results : [];
+  return rows.map(r => ({
+    ...r,
+    id: r.order_code,
+    username: r.roblox_username,
+    account_username: r.web_username,
+    owner_username: r.web_username,
+    order_type: r.service_type,
+    shop_price_vnd: Number(r.price_vnd || 0),
+    supplier: "Shouldcare",
+    display_content: r.display_content || (shopStatusIsCompleted(r.status) ? "Đơn của bạn đã hoàn tất!" : (r.supplier_content || r.partner_note || ""))
+  }));
+}
+
+async function listCardsFromD1AndKv(env, limit = 500) {
+  const safeLimit = Math.min(1000, Math.max(1, Number(limit) || 500));
+  const merged = new Map();
+  const addCard = (c) => {
+    if (!c || !c.id) return;
+    if (!merged.has(String(c.id))) merged.set(String(c.id), c);
+  };
+
+  if (hasDb(env)) {
+    try {
+      await ensureCardsTable(env);
+      const res = await env.DB.prepare("SELECT * FROM shouldcare_cards ORDER BY created_at DESC LIMIT ?1").bind(safeLimit).all();
+      if (Array.isArray(res?.results)) res.results.forEach(addCard);
+    } catch {}
+  }
+
+  if (hasKv(env)) {
+    for (const k of ["cards:all", "shouldcare:cards", "cards"]) {
+      const kvVal = await safeKvGet(env, k, "json");
+      if (Array.isArray(kvVal)) kvVal.forEach(addCard);
+    }
+  }
+
+  getMemoryAuthStore().cards.forEach(addCard);
+  const out = Array.from(merged.values());
+  out.sort((a, b) => parseTimestampSafe(b.created_at) - parseTimestampSafe(a.created_at));
+  return out.slice(0, safeLimit);
+}
+
+async function adjustUserBalanceAtomic(env, username, delta, kind, note, refCode = "") {
+  const lowerU = String(username || "").toLowerCase();
+  const deltaInt = Math.round(Number(delta || 0));
+  const now = new Date().toISOString();
+
+  if (hasDb(env)) {
+    await ensureAuthTables(env);
+    await ensureUsersTotalDepositedColumn(env);
+    if (deltaInt < 0) {
+      const need = Math.abs(deltaInt);
+      const upd = await env.DB.prepare(
+        "UPDATE users SET balance = balance - ?1, updated_at = ?2 WHERE lower(username) = ?3 AND balance >= ?1"
+      ).bind(need, now, lowerU).run();
+      if (!upd || !upd.meta || Number(upd.meta.changes || 0) === 0) {
+        return { ok: false, error: "Số dư không đủ để thanh toán đơn hàng" };
+      }
+    } else if (deltaInt > 0) {
+      const addDep = (kind === "card_approve" || kind === "deposit" || kind === "topup" || kind === "sepay") ? deltaInt : 0;
+      await env.DB.prepare(
+        "UPDATE users SET balance = balance + ?1, total_deposited = COALESCE(total_deposited, 0) + ?2, updated_at = ?3 WHERE lower(username) = ?4"
+      ).bind(deltaInt, addDep, now, lowerU).run();
+    }
+    const row = await env.DB.prepare("SELECT balance FROM users WHERE lower(username) = ?1 LIMIT 1").bind(lowerU).first();
+    const balanceAfter = Number(row?.balance || 0);
+    await env.DB.prepare(
+      "INSERT INTO wallet_transactions (username, delta, balance_after, kind, note, ref_code, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    ).bind(username, deltaInt, balanceAfter, kind, note || "", refCode || "", now).run();
+    return { ok: true, balance_after: balanceAfter };
+  }
+
+  const user = await findUserByIdentifier(env, username);
+  if (!user) return { ok: false, error: "Không tìm thấy tài khoản" };
+  const current = Number(user.balance || 0);
+  if (deltaInt < 0 && current < Math.abs(deltaInt)) return { ok: false, error: "Số dư không đủ" };
+  const nextBal = Math.max(0, current + deltaInt);
+  await saveUserRecord(env, { ...user, balance: nextBal, updated_at: now }, true);
+  return { ok: true, balance_after: nextBal };
+}
+
+function extractUsernameFromContent(content) {
+  const raw = String(content || "").trim();
+  if (!raw) return "";
+  const patterns = [
+    /(?:^|[\s._:-])(?:NAP|TOPUP|MIYANO|SHOP|CK|QR)[\s._:-]+([a-zA-Z0-9_.-]{3,32})/i,
+    /(?:^|[\s._:-])(?:NAP|TOPUP|MIYANO)([a-zA-Z0-9_.-]{3,32})/i,
+    /@([a-zA-Z0-9_.-]{3,32})/
+  ];
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (m && m[1]) return String(m[1]).replace(/^@+/, "").trim().toLowerCase();
+  }
+  return "";
+}
+
+function verifySepayAuth(request, env) {
+  const expectedKey = getSepayApiKey(env);
+  if (!expectedKey) return false;
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  const apiKeyHeader = (request.headers.get("X-Sepay-Api-Key") || request.headers.get("X-Api-Key") || "").trim();
+  const bearerMatch = authHeader.match(/^(?:Apikey|Bearer)\s+(.+)$/i);
+  const provided = (bearerMatch ? bearerMatch[1] : apiKeyHeader || "").trim();
+  return Boolean(provided) && provided === expectedKey;
+}
+
+async function processSepayWebhookPayload(env, body) {
+  const obj = body && typeof body === "object" ? body : {};
+  if (!hasDb(env)) return { status: false, message: "Thiếu D1; từ chối cộng tiền để tránh ghi nhận không bền vững." };
+  const txId = String(obj.id || obj.transaction_id || obj.sepay_tx_id || obj.referenceCode || obj.code || "").trim();
+  if (!txId || txId.length > 160) return { status: false, message: "Thiếu mã giao dịch ngân hàng duy nhất; không cộng tiền." };
+  const refCode = String(obj.referenceCode || obj.reference_code || txId).trim();
+  const gateway = String(obj.gateway || obj.bank_brand_name || obj.bankName || "SePay").trim();
+  const content = String(obj.content || obj.description || obj.transferContent || obj.note || "").trim();
+  const description = String(obj.description || "").trim();
+  const transferType = String(obj.transferType || obj.type || "").trim().toLowerCase();
+  const amount = Math.round(Number(obj.transferAmount ?? obj.amount ?? obj.transfer_amount ?? 0));
+  if (!["in", "credit", "incoming"].includes(transferType) || !Number.isSafeInteger(amount) || amount <= 0) {
+    return { status: false, message: "Chỉ chấp nhận giao dịch tiền vào có số tiền nguyên dương." };
+  }
+  const candidateUser = extractUsernameFromContent(content) || extractUsernameFromContent(description);
+  const matchedUser = candidateUser ? await findUserByIdentifier(env, candidateUser) : null;
+  const now = new Date().toISOString();
+  await ensureSepayTable(env);
+  await ensureAuthTables(env);
+  try {
+    // SePay transaction ID is unique. The balance update only runs when INSERT OR IGNORE inserted a new row.
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO sepay_transactions (
+        sepay_tx_id,reference_code,gateway,content,transfer_amount,credited_amount,matched_username,status,raw_payload,created_at
+      ) VALUES (?1,?2,?3,?4,?5,0,?6,'pending',?7,?8)`)
+        .bind(txId, refCode, gateway, content, amount, matchedUser?.username || candidateUser || "", JSON.stringify(obj).slice(0,8000), now),
+      env.DB.prepare(`UPDATE users SET balance=balance+?1,total_deposited=COALESCE(total_deposited,0)+?1,updated_at=?2
+        WHERE lower(username)=lower(?3) AND changes()>0`)
+        .bind(amount, now, matchedUser?.username || "__NO_MATCH__"),
+      env.DB.prepare(`UPDATE sepay_transactions SET credited_amount=?1,status='credited'
+        WHERE sepay_tx_id=?2 AND status='pending' AND changes()>0`)
+        .bind(amount, txId),
+      env.DB.prepare(`INSERT INTO wallet_transactions (username,delta,balance_after,kind,note,ref_code,created_at)
+        SELECT username,?1,balance,'sepay',?2,?3,?4 FROM users
+        WHERE lower(username)=lower(?5) AND changes()>0`)
+        .bind(amount, `SePay QR (${gateway})${content ? ` • ${content}` : ""}`, refCode, now, matchedUser?.username || "__NO_MATCH__")
+    ]);
+  } catch (err) {
+    const dup = await env.DB.prepare("SELECT status,matched_username,credited_amount FROM sepay_transactions WHERE sepay_tx_id=?1 LIMIT 1").bind(txId).first();
+    if (dup) return { status: true, duplicate: true, sepay_tx_id: txId, matched_username: dup.matched_username || "", credited_amount: Number(dup.credited_amount || 0), tx_status: dup.status || "pending" };
+    return { status: false, message: `Không thể ghi nhận giao dịch ngân hàng an toàn: ${err?.message || "D1 error"}` };
+  }
+  const saved = await env.DB.prepare("SELECT status,matched_username,credited_amount FROM sepay_transactions WHERE sepay_tx_id=?1 LIMIT 1").bind(txId).first();
+  if (saved?.status === "pending" && !Number(saved.credited_amount || 0)) {
+    await env.DB.prepare("UPDATE sepay_transactions SET status='unmatched' WHERE sepay_tx_id=?1 AND status='pending'").bind(txId).run();
+  }
+  const finalRow = await env.DB.prepare("SELECT status,matched_username,credited_amount FROM sepay_transactions WHERE sepay_tx_id=?1 LIMIT 1").bind(txId).first();
+  return {
+    status: true,
+    duplicate: false,
+    sepay_tx_id: txId,
+    reference_code: refCode,
+    gateway,
+    content,
+    transfer_amount: amount,
+    credited_amount: Number(finalRow?.credited_amount || 0),
+    matched_username: finalRow?.matched_username || "",
+    tx_status: finalRow?.status || "unmatched"
+  };
+}
+
+async function listSepayTransactions(env, limit = 50) {
+  if (!hasDb(env)) return [];
+  await ensureSepayTable(env);
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+  const res = await env.DB.prepare(
+    "SELECT id, sepay_tx_id, reference_code, gateway, content, transfer_amount, credited_amount, matched_username, status, created_at FROM sepay_transactions ORDER BY id DESC LIMIT ?1"
+  ).bind(safeLimit).all();
+  return Array.isArray(res?.results) ? res.results : [];
+}
+
+async function listWalletHistoryAdmin(env, username = "") {
+  if (!hasDb(env)) return [];
+  await ensureAuthTables(env);
+  const clean = String(username || "").replace(/^@+/, "").trim().toLowerCase();
+  if (clean) {
+    const res = await env.DB.prepare(
+      "SELECT id, username, delta, balance_after, kind, note, ref_code, created_at FROM wallet_transactions WHERE lower(username) = ?1 ORDER BY id DESC LIMIT 200"
+    ).bind(clean).all();
+    return Array.isArray(res?.results) ? res.results : [];
+  }
+  const res = await env.DB.prepare(
+    "SELECT id, username, delta, balance_after, kind, note, ref_code, created_at FROM wallet_transactions ORDER BY id DESC LIMIT 200"
+  ).all();
+  return Array.isArray(res?.results) ? res.results : [];
+}
+
+function extractOrdersArrayFromPartnerResponse(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== "object") return [];
+  const candidates = [
+    raw.orders,
+    raw.items,
+    raw.list,
+    raw.transactions,
+    raw.data?.orders,
+    raw.data?.items,
+    raw.data?.list,
+    raw.data?.transactions,
+    Array.isArray(raw.data) ? raw.data : null
+  ];
+  for (const c of candidates) {
+    if (Array.isArray(c)) return c;
+  }
+  return [];
+}
+
+
+async function syncSingleOrderFromPartner(env, orderCode) {
+  if (!hasDb(env) || !getShouldCareApiKey(env)) return { ok: false, message: "Thiếu D1 hoặc SHOULDCARE_API_KEY" };
+  await ensureShopWalletOrdersTable(env);
+  const code = String(orderCode || "").trim().toUpperCase();
+  const row = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE upper(order_code)=?1 LIMIT 1").bind(code).first();
+  if (!row) return { ok: false, message: "Không tìm thấy đơn Shop Miyano" };
+  if (Number(row.refunded || 0) === 1) return { ok: true, order: row, unchanged: true };
+  const partnerCode = String(row.partner_order_code || row.order_code);
+  for (const ep of [
+    `/orders/status?order_code=${encodeURIComponent(partnerCode)}`,
+    `/orders/check-status?order_code=${encodeURIComponent(partnerCode)}`,
+    `/orders/status?order_id=${encodeURIComponent(partnerCode)}`
+  ]) {
+    try {
+      const res = await callShouldCare(env, ep, { method: "GET" });
+      if (!res.ok || !res.data || res.data.status === false) continue;
+      const pd = extractPartnerOrderData(res.data);
+      const status = pd.status || row.status;
+      const supplierContent = pd.content || pd.note || row.supplier_content || "";
+      const displayContent = getShopDisplayContent(status, supplierContent);
+      const now = new Date().toISOString();
+      await env.DB.prepare(`UPDATE shop_wallet_orders SET partner_order_code=COALESCE(NULLIF(?1,''),partner_order_code),status=?2,partner_status=?2,partner_note=?3,supplier_content=?4,display_content=?5,done_image=CASE WHEN ?6!='' THEN ?6 ELSE done_image END,raw_response=?7,updated_at=?8 WHERE order_code=?9`)
+        .bind(pd.code, status, displayContent || supplierContent, supplierContent, displayContent, pd.image, JSON.stringify(res.data).slice(0,12000), now, code).run();
+      let refund = null;
+      if (shopStatusNeedsRefund(status)) refund = await refundShopWalletOrderAtomic(env, code, supplierContent || "Đại lý xác nhận hủy đơn");
+      const fresh = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE order_code=?1").bind(code).first();
+      return { ok: true, endpoint: ep, order: fresh, refund };
+    } catch {}
+  }
+  return { ok: false, message: "Đại lý chưa trả trạng thái mới" };
+}
+
+async function syncShopWalletOrders(env, limit = 100) {
+  if (!hasDb(env) || !getShouldCareApiKey(env)) return { ok: false, synced: 0, message: "Thiếu D1 hoặc SHOULDCARE_API_KEY" };
+  await ensureShopWalletOrdersTable(env);
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 100));
+  const result = await env.DB.prepare(`
+    SELECT order_code FROM shop_wallet_orders
+    WHERE refunded=0 AND (upper(status) NOT IN ('COMPLETED','COMPLETE','SUCCESS','DONE','DELIVERED','PAID_DONE','HOÀN THÀNH','HOÀN TẤT','THÀNH CÔNG') OR done_image IS NULL OR done_image='')
+    ORDER BY created_at ASC LIMIT ?1
+  `).bind(safeLimit).all();
+  let synced = 0, failed = 0;
+  for (const row of (result?.results || [])) {
+    const r = await syncSingleOrderFromPartner(env, row.order_code);
+    if (r.ok) synced++; else failed++;
+  }
+  return { ok: failed === 0, synced, failed, checked: (result?.results || []).length };
+}
+
+async function handleAdminRoutes(request, env, url, origin) {
+  const path = url.pathname.replace(/\/+$/, "");
+  if (!path.startsWith("/api/admin/")) return null;
+  const configuredAdminKey = String(env?.ADMIN_API_KEY || "").trim();
+  if (!configuredAdminKey) {
+    return jsonRes({ status: false, message: "Worker chưa cấu hình ADMIN_API_KEY; đã khóa API quản trị." }, 503, origin);
+  }
+  if (String(request.headers.get("X-Admin-Key") || "") !== configuredAdminKey) {
+    return jsonRes({ status: false, message: "Admin key không hợp lệ." }, 401, origin);
+  }
+
+  if (path === "/api/admin/users" && request.method === "GET") {
+    if (!hasDb(env)) return jsonRes({ status: true, users: [] }, 200, origin);
+    await ensureAuthTables(env);
+    await ensureUsersTotalDepositedColumn(env);
+    const res = await env.DB.prepare("SELECT id, username, email, balance, COALESCE(total_deposited, 0) AS total_deposited, created_at, updated_at FROM users ORDER BY id DESC LIMIT 500").all();
+    return jsonRes({ status: true, users: res?.results || [] }, 200, origin);
+  }
+
+  if (path === "/api/admin/orders/sync-one" && request.method === "POST") {
+    const body = await readJsonBody(request) || {};
+    const code = String(body.order_code || "").trim().toUpperCase();
+    if (!code) return jsonRes({ status: false, message: "Thiếu mã đơn" }, 400, origin);
+    const sync = await syncSingleOrderFromPartner(env, code);
+    if (!sync.ok) return jsonRes({ status: false, message: sync.message || "Không đồng bộ được đơn" }, 400, origin);
+    return jsonRes({ status: true, order: sync.order || null, sync }, 200, origin);
+  }
+
+  if (path === "/api/admin/orders/sync" && request.method === "POST") {
+    const syncRes = await syncShopWalletOrders(env, 100);
+    const orders = await listOrdersFromD1AndKv(env, { limit: 500 });
+    return jsonRes({ status: true, sync: syncRes, orders, data: { orders, sync: syncRes } }, 200, origin);
+  }
+
+  if (path === "/api/admin/orders" && request.method === "GET") {
+    const limit = Number(url.searchParams.get("limit") || 500);
+    const username = url.searchParams.get("username") || "";
+    const shouldSync = url.searchParams.get("sync") === "1";
+    let syncInfo = null;
+    if (shouldSync) {
+      syncInfo = await syncShopWalletOrders(env, 100);
+    }
+    const orders = await listOrdersFromD1AndKv(env, { limit, username });
+    return jsonRes({ status: true, sync: syncInfo, orders, data: { orders, sync: syncInfo } }, 200, origin);
+  }
+
+  if (path === "/api/admin/user-purchases" && request.method === "GET") {
+    const username = url.searchParams.get("username") || "";
+    const orders = await listOrdersFromD1AndKv(env, { limit: 200, username });
+    return jsonRes({ status: true, orders, data: { orders } }, 200, origin);
+  }
+
+  if (path === "/api/admin/cards" && request.method === "GET") {
+    const cards = await listCardsFromD1AndKv(env, 500);
+    return jsonRes({ status: true, cards, data: { cards } }, 200, origin);
+  }
+
+  if (path === "/api/admin/cards/approve" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const cardId = String(body.id || "").trim();
+    const username = String(body.username || "").replace(/^@+/, "").trim();
+    const creditAmount = Math.round(Number(body.credit_amount ?? body.receive_amount ?? body.amount ?? 0));
+    if (!cardId || !username) return jsonRes({ status: false, message: "Thiếu id hoặc username" }, 400, origin);
+    const user = await findUserByIdentifier(env, username);
+    if (!user) return jsonRes({ status: false, message: `Không tìm thấy @${username}` }, 404, origin);
+
+    const now = new Date().toISOString();
+    let balanceAfter = Number(user.balance || 0);
+    if (creditAmount > 0) {
+      const adj = await adjustUserBalanceAtomic(env, user.username, creditAmount, "card_approve", `Duyệt thẻ #${cardId}`, cardId);
+      if (!adj.ok) return jsonRes({ status: false, message: adj.error }, 400, origin);
+      balanceAfter = adj.balance_after;
+    }
+    if (hasDb(env)) {
+      try {
+        await ensureCardsTable(env);
+        await env.DB.prepare(
+          "UPDATE shouldcare_cards SET status = 'approved', credited = 1, updated_at = ?1 WHERE id = ?2"
+        ).bind(now, cardId).run();
+      } catch {}
+    }
+    return jsonRes({ status: true, message: "Đã duyệt thẻ", data: { id: cardId, username: user.username, balance: balanceAfter } }, 200, origin);
+  }
+
+  if (path === "/api/admin/cards/reject" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const cardId = String(body.id || "").trim();
+    if (!cardId) return jsonRes({ status: false, message: "Thiếu id thẻ" }, 400, origin);
+    const now = new Date().toISOString();
+    if (hasDb(env)) {
+      try {
+        await ensureCardsTable(env);
+        await env.DB.prepare(
+          "UPDATE shouldcare_cards SET status = 'rejected', updated_at = ?1 WHERE id = ?2"
+        ).bind(now, cardId).run();
+      } catch {}
+    }
+    return jsonRes({ status: true, message: "Đã từ chối thẻ", data: { id: cardId } }, 200, origin);
+  }
+
+  if (path === "/api/admin/partner/me" && request.method === "GET") {
+    if (!getShouldCareApiKey(env)) {
+      return jsonRes({ status: true, data: { configured: false, balance: null } }, 200, origin);
+    }
+    try {
+      const scRes = await callShouldCare(env, "/partner/me", { method: "GET" });
+      return jsonRes(scRes.data || { status: scRes.ok }, scRes.status || 200, origin);
+    } catch {
+      return jsonRes({ status: false, message: "Không kết nối được đại lý" }, 502, origin);
+    }
+  }
+
+  if (path === "/api/admin/wallet/adjust" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const username = String(body.username || "").replace(/^@+/, "").trim();
+    const delta = Math.round(Number(body.delta ?? body.amount ?? 0));
+    const reason = String(body.reason || body.note || "Admin điều chỉnh ví thủ công").trim();
+    const existing = await findUserByIdentifier(env, username);
+    if (!existing) return jsonRes({ status: false, message: `Không tìm thấy @${username}` }, 404, origin);
+    const adj = await adjustUserBalanceAtomic(env, existing.username, delta, "admin_adjust", reason, "");
+    if (!adj.ok) return jsonRes({ status: false, message: adj.error }, 400, origin);
+    return jsonRes({ status: true, data: { username: existing.username, delta, balance: adj.balance_after } }, 200, origin);
+  }
+
+  if (path === "/api/admin/wallet/history" && request.method === "GET") {
+    const txs = await listWalletHistoryAdmin(env, url.searchParams.get("username") || "");
+    return jsonRes({ status: true, transactions: txs, data: { transactions: txs } }, 200, origin);
+  }
+
+  return jsonRes({ status: false, message: "Route Admin không tồn tại", path }, 404, origin);
+}
+
+const FINAL_NON_REFUND_STATUSES = new Set([
+  "COMPLETED", "COMPLETE", "SUCCESS", "DONE", "DELIVERED", "PAID_DONE", "HOÀN THÀNH", "HOÀN TẤT", "THÀNH CÔNG"
+]);
+
+function normalizeOrderStatusUpper(raw) {
+  return String(raw || "").trim().toUpperCase();
+}
+
+
+async function handleShouldCareRoutes(request, env, url, origin) {
+  const path = normalizeOrderPath(url.pathname).replace(/\/+$/, "");
+
+  if (request.method === "POST" && ["/api/orders/vsphone", "/api/shouldcare/orders/vsphone"].includes(path)) {
+    return jsonRes({ status: false, message: "Mua VSPhone chưa được mở trong luồng trừ ví an toàn. Vui lòng không gửi đơn qua API cũ." }, 403, origin);
+  }
+
+  if (request.method === "POST" && [
+    "/api/shouldcare/orders/robux-plus",
+    "/api/shouldcare/orders/robux-120h",
+    "/api/orders/robux-plus",
+    "/api/orders/robux-120h",
+    "/api/orders/1s"
+  ].includes(path)) {
+    return jsonRes({ status: false, message: "Đơn Robux phải được tạo qua ví Shop Miyano để kiểm tra và trừ số dư an toàn." }, 403, origin);
+  }
+
+  const isSepayWebhookPath =
+    path === "/api/webhook/sepay" ||
+    path === "/api/webhooks/sepay" ||
+    path === "/api/sepay/webhook" ||
+    path === "/api/sepay/webhooks";
+
+  if (isSepayWebhookPath && request.method === "POST") {
+    if (!verifySepayAuth(request, env)) {
+      return jsonRes({ status: false, message: "SePay API Key không hợp lệ" }, 401, origin);
+    }
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    const result = await processSepayWebhookPayload(env, body);
+    return jsonRes(result, result.status === false ? 400 : 200, origin);
+  }
+
+  if (path === "/api/sepay/transactions" && request.method === "GET") {
+    const limit = Number(url.searchParams.get("limit") || 50);
+    const transactions = await listSepayTransactions(env, limit);
+    return jsonRes({ status: true, transactions, data: { transactions } }, 200, origin);
+  }
+
+  if (path === "/api/orders/create" && request.method === "POST") {
+    return jsonRes({ status: false, message: "API tạo đơn cũ đã khóa. Hãy mua qua /api/shop/orders/create để xác thực và trừ ví an toàn." }, 403, origin);
+  }
+
+  if ((path === "/api/orders/me" || path === "/api/orders/history" || path === "/api/orders/my") && request.method === "GET") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Vui lòng đăng nhập để xem lịch sử đơn hàng." }, 401, origin);
+    const limit = Number(url.searchParams.get("limit") || 100);
+    const orders = await listOrdersFromD1AndKv(env, { limit, username: sess.username });
+    return jsonRes({ ok: true, status: true, orders, data: { orders } }, 200, origin);
+  }
+
+  if (path === "/api/orders/sync" && request.method === "POST") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Vui lòng đăng nhập để đồng bộ đơn." }, 401, origin);
+    const body = await readJsonBody(request) || {};
+    const orderCode = String(body.order_code || url.searchParams.get("order_code") || "").trim().toUpperCase();
+    if (!orderCode) return jsonRes({ status: false, message: "Thiếu mã đơn Shop Miyano." }, 400, origin);
+    const own = await env.DB.prepare("SELECT order_code FROM shop_wallet_orders WHERE upper(order_code)=?1 AND lower(web_username)=lower(?2)").bind(orderCode, sess.username).first();
+    if (!own) return jsonRes({ status: false, message: "Đơn không thuộc tài khoản của bạn." }, 403, origin);
+    const single = await syncSingleOrderFromPartner(env, orderCode);
+    return jsonRes({ status: single.ok, sync: single, data: single }, single.ok ? 200 : 400, origin);
+  }
+
+  if (path === "/api/wallet/movements" && request.method === "GET") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Vui lòng đăng nhập." }, 401, origin);
+    const rows = await listWalletHistoryAdmin(env, sess.username);
+    const movements = rows.map((r) => ({
+      id: r.id,
+      username: r.username,
+      delta: Number(r.delta || 0),
+      amount: Math.abs(Number(r.delta || 0)),
+      sign: Number(r.delta || 0) < 0 ? "-" : "+",
+      balance_after: Number(r.balance_after || 0),
+      kind: r.kind || "adjust",
+      source: r.kind === "sepay" ? "sepay" : (r.kind === "admin_adjust" ? "admin" : "wallet"),
+      note: r.note || "",
+      ref_code: r.ref_code || "",
+      status: r.kind === "refund" ? "refunded" : (Number(r.delta || 0) < 0 ? "deducted" : "credited"),
+      created_at: r.created_at
+    }));
+    return jsonRes({ status: true, movements, data: { movements } }, 200, origin);
+  }
+
+  if ((path === "/api/orders/refund" || path === "/api/wallet/refund") && request.method === "POST") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Chưa đăng nhập" }, 401, origin);
+    const body = await readJsonBody(request);
+    if (!body) return jsonRes({ status: false, message: "Body JSON không hợp lệ" }, 400, origin);
+    if (!body.username) body.username = sess.username;
+    if (String(body.username).toLowerCase() !== String(sess.username).toLowerCase()) {
+      return jsonRes({ status: false, message: "Không thể hoàn tiền cho tài khoản khác" }, 403, origin);
+    }
+    const orderCode = String(body.order_id || body.order_code || "").trim().toUpperCase();
+    const row = await env.DB.prepare("SELECT * FROM shop_wallet_orders WHERE upper(order_code)=?1 AND lower(web_username)=lower(?2) LIMIT 1").bind(orderCode, sess.username).first();
+    if (!row) return jsonRes({ status: false, message: "Không tìm thấy đơn mua bằng ví của tài khoản này." }, 404, origin);
+    if (!shopStatusNeedsRefund(row.status)) return jsonRes({ status: false, message: "Đại lý chưa xác nhận hủy; chưa thể hoàn tiền." }, 409, origin);
+    const refund = await refundShopWalletOrderAtomic(env, row.order_code, "Đại lý xác nhận hủy đơn");
+    if (!refund.ok) return jsonRes({ status: false, message: refund.message }, 409, origin);
+    return jsonRes({ status: true, ...refund }, 200, origin);
+  }
+
+  if (path === "/api/wallet/history" && request.method === "GET") {
+    const sess = await getSessionFromToken(env, extractBearerToken(request));
+    if (!sess) return jsonRes({ status: false, message: "Vui lòng đăng nhập." }, 401, origin);
+    const transactions = await listWalletHistoryAdmin(env, sess.username);
+    return jsonRes({ status: true, transactions, data: { transactions } }, 200, origin);
+  }
+
+  if (path === "/api/shouldcare/orders/status" && request.method === "GET") {
+    const code = String(url.searchParams.get("order_code") || "").trim();
+    if (code) {
+      const all = await listOrdersFromD1AndKv(env, { limit: 500 });
+      const found = all.find((o) => String(o.order_code || o.partner_order_code || "").toLowerCase() === code.toLowerCase());
+      if (found && !getShouldCareApiKey(env)) {
+        return jsonRes({ ok: true, status: true, data: found }, 200, origin);
+      }
+    }
+  }
+
+  if (path.startsWith("/api/shouldcare/")) {
+    const subPath = path.replace(/^\/api\/shouldcare/, "");
+    const qs = url.search ? url.search : "";
+    const scRes = await callShouldCare(env, `${subPath}${qs}`, {
+      method: request.method,
+      body: request.method === "POST" || request.method === "PUT" ? await readJsonBody(request) : null
+    });
+    return jsonRes(scRes.data || { status: scRes.ok }, scRes.status || 200, origin);
+  }
+
+  return null;
+}
+
+export default {
+  async fetch(request, env) {
+    const reqOrigin = request.headers.get("Origin");
+    const origin = reqOrigin || "*";
+    if (request.headers.get("X-Miyano-Hop") === "1") {
+      return jsonRes({ status: false, message: "Loop detected" }, 508, origin);
+    }
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    }
+
+    try {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/health") {
+        return jsonRes({
+          status: true,
+          version: "6.0.0-strict-wallet-supplier-proof",
+          message: "Worker sẵn sàng",
+          hostingWorkerUrl: getHostingWorkerUrl(env),
+          min_plus_robux: MIN_PLUS_ROBUX,
+          min_120h_robux: MIN_120H_ROBUX,
+          hasApiKey: Boolean(getShouldCareApiKey(env)),
+          hasSepayKey: Boolean(getSepayApiKey(env)),
+          hasApibankToken: Boolean(getApibankToken(env)),
+          hasD1: hasDb(env),
+          hasKv: hasKv(env),
+          provider: "shouldcare"
+        }, 200, origin);
+      }
+
+      if (
+        url.pathname.startsWith("/api/auth/") ||
+        url.pathname === "/api/partner/login" ||
+        url.pathname === "/api/partner/register" ||
+        url.pathname === "/api/partner/me" ||
+        url.pathname === "/api/login" ||
+        url.pathname === "/api/register"
+      ) {
+        const authRes = await handleAuthRoutes(request, env, url, origin);
+        if (authRes) return authRes;
+      }
+
+      if (url.pathname.startsWith("/api/admin/")) {
+        const adminRes = await handleAdminRoutes(request, env, url, origin);
+        if (adminRes) return adminRes;
+      }
+
+      const shopOrderRes = await handleShopWalletOrderRoutes(request, env, url, origin);
+      if (shopOrderRes) return shopOrderRes;
+
+      const scRes = await handleShouldCareRoutes(request, env, url, origin);
+      if (scRes) return scRes;
+
+      return jsonRes({ status: false, message: "Route không tồn tại", path: url.pathname }, 404, origin);
+    } catch (err) {
+      return jsonRes({
+        status: false,
+        message: `Lỗi máy chủ Worker: ${err && err.message ? err.message : "Unknown error"}`
+      }, 500, origin);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    const task = syncShopWalletOrders(env, 100).catch((err) => ({ ok: false, error: err?.message || "cron_error" }));
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+    else await task;
+  }
+};
